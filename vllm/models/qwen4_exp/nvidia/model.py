@@ -95,6 +95,12 @@ from .hyperconnection import (
 )
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
+from .online_fp8 import (
+    hc_fp8_enabled,
+    log_hc_fp8,
+    log_side_layers,
+    maybe_quantize_side_layers,
+)
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
@@ -843,9 +849,16 @@ class Qwen4ExpForCausalLM(
         self.quant_config = vllm_config.quant_config
         self.config = config
         self.scheduler_config = vllm_config.scheduler_config
+        # [online-fp8] QWEN4EXP_SIDE_FP8: compose online FP8 onto the target's
+        # quant config before the decoder layers are built.
+        side_fp8 = maybe_quantize_side_layers(self.quant_config)
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        if side_fp8:
+            log_side_layers(self.model)
+        if hc_fp8_enabled():
+            log_hc_fp8(self.model)
         self.lm_head: ParallelLMHead | PPMissingLayer
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(

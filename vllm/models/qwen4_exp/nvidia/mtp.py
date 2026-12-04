@@ -65,6 +65,7 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+from .online_fp8 import log_mtp_dense, maybe_quantize_mtp_dense
 
 
 def _remap_ignored_layers(
@@ -170,6 +171,9 @@ def _make_draft_vllm_config(
                     }
                 )
             )
+        # [online-fp8] QWEN4EXP_MTP_DENSE_FP8: compose online 8-bit onto the
+        # draft quant config for the BF16 dense MTP projections.
+        maybe_quantize_mtp_dense(draft_quant_config)
 
     draft_vllm_config = replace(
         vllm_config,
@@ -211,6 +215,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.mtp_start_layer_idx,
             self.num_mtp_layers,
         )
+        log_mtp_dense(draft_vllm_config.quant_config)
         # Shared by the draft QSA layers; the proposer replaces the top-k buffer
         # (here and in every draft module) with the target model's.
         topk_indices_buffer = None

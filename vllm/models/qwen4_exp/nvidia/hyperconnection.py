@@ -37,6 +37,7 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from .online_fp8 import hc_fp8_quant_config
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
     SM100_DOWN_MIN_M,
@@ -108,29 +109,38 @@ class GatedResidual(nn.Module):
         # good alignment and performant implementation chosen by CuBLAS heuristics.
         self.pad_size = (-(self.hc_lowrank + self.hc_count)) % 16 if use_combine else 0
         if use_combine:
+            # [online-fp8] QWEN4EXP_HC_FP8: online 8-bit for target HC
+            # projections (hc_fp8_quant_config -> None = stock BF16).
+            down_prefix = maybe_prefix(prefix, "input_mix_weight_down_block_inject")
+            down_quant = hc_fp8_quant_config(down_prefix)
             self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
                 self.hyper_hidden_size,
                 [self.hc_lowrank, self.hc_count],
                 padding_size=self.pad_size,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                quant_config=down_quant,
+                prefix=down_prefix,
                 return_bias=False,
                 disable_tp=True,
             )
             weight = self.input_mix_weight_down_block_inject.weight
+            # The fused down+SiLU kernels take a BF16 weight, so converted
+            # layers run as Linear (FP8 GEMM) + the stock hc_silu kernel.
             self._use_hc_down_silu = (
-                weight.shape[1] % 8 == 0
+                down_quant is None
+                and weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
                 and current_platform.has_device_capability(90)
             )
             self._use_hc_down_silu_sm100 = (
-                not envs.VLLM_BATCH_INVARIANT
+                down_quant is None
+                and not envs.VLLM_BATCH_INVARIANT
                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
             self._use_hc_down_silu_triton = (
-                not envs.VLLM_BATCH_INVARIANT
+                down_quant is None
+                and not envs.VLLM_BATCH_INVARIANT
                 and current_platform.is_device_capability_family(80)
                 and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
             )
@@ -145,29 +155,41 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
+                quant_config=hc_fp8_quant_config(
+                    maybe_prefix(prefix, "input_mix_weight_down")
+                ),
                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
                 return_bias=False,
             )
+        up_prefix = maybe_prefix(prefix, "input_mix_weight_up")
+        up_quant = hc_fp8_quant_config(up_prefix)
         self.input_mix_weight_up = ReplicatedLinear(
             self.hc_lowrank,
             self.hyper_hidden_size,
             bias=False,
             params_dtype=config.params_dtype,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+            quant_config=up_quant,
+            prefix=up_prefix,
             return_bias=False,
         )
         w_up = self.input_mix_weight_up.weight
         batch_invariant = envs.VLLM_BATCH_INVARIANT
-        self._use_hc_up_gate_mix_small_m = not batch_invariant and (
-            hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+        # The fused up/gate-mix kernels take a BF16 weight, so converted layers
+        # run as Linear (FP8 GEMM) + the stock hc_gate_mix kernel.
+        self._use_hc_up_gate_mix_small_m = (
+            up_quant is None
+            and not batch_invariant
+            and hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_tcgen05 = not batch_invariant and (
-            hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_tcgen05 = (
+            up_quant is None
+            and not batch_invariant
+            and hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_triton = not batch_invariant and (
-            hc_up_gate_mix_triton_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_triton = (
+            up_quant is None
+            and not batch_invariant
+            and hc_up_gate_mix_triton_supported(w_up, self.hc_count)
         )
         self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
             (self.hidden_size, self.hc_lowrank), 9
