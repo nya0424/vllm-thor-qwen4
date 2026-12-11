@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import ClassVar, cast
@@ -751,7 +752,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and speculative_config.target_model_config is not None
             ):
                 architecture = speculative_config.target_model_config.architecture
-            if architecture != "Qwen4MoeForConditionalGeneration":
+            if (
+                architecture != "Qwen4MoeForConditionalGeneration"
+                # The NVFP4 store derives its block scales from the live row
+                # (ops/qsa_nvfp4._store_qat_row), so any QSA model can use it;
+                # only the QAT-tuned Qwen4 MoE checkpoint is validated.
+                and not os.environ.get("QWEN4EXP_ALLOW_NVFP4_KV", "").startswith("1")
+            ):
                 raise NotImplementedError(
                     "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
                 )
