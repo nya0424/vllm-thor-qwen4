@@ -82,6 +82,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
+    qsa_nvfp4_primts_supported,
     qsa_store_nvfp4_cache,
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
@@ -232,7 +233,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.block_topk = block_topk
         self.max_decode_query_len = 1 + vllm_config.num_speculative_tokens
         if self.is_nvfp4:
-            if not current_platform.is_device_capability_family(100):
+            if not qsa_nvfp4_primts_supported():
                 return
             # Eager plans are bounded separately from CUDA Graph-owned plans.
             num_layers = len(self.layer_names)
@@ -301,8 +302,8 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
             # SM100 runs PrimTS; SM80-90 use FlashInfer's default paged kernel
-            # and SM11x-12x the Triton split-K kernel.
-            if not current_platform.is_device_capability_family(100):
+            # and SM11x-12x the Triton split-K kernel unless opted in.
+            if not qsa_nvfp4_primts_supported():
                 return metadata
             metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
                 cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist(),
@@ -524,7 +525,10 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
-            if current_platform.has_device_capability(110):
+            if (
+                not qsa_nvfp4_primts_supported()
+                and current_platform.has_device_capability(110)
+            ):
                 qsa_nvfp4_triton(
                     query,
                     key_cache,

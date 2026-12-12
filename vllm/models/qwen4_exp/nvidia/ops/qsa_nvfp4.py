@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVFP4 KV cache store and FlashInfer PrimTS attention for Qwen4Exp QSA."""
 
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -17,6 +18,37 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 
 logger = init_logger(__name__)
+
+
+def _widen_prims_ts_allowlist() -> None:
+    """Admit this device to FlashInfer's PrimTS runtime allowlist.
+
+    The CuTe DSL kernels compile for the device's own target (sm110a here),
+    so the allowlist only names the architectures FlashInfer has measured.
+    """
+    from flashinfer.attention.prims_ts import context, decode
+
+    major, minor = current_platform.get_device_capability()
+    for module in (decode, context):
+        if (major, minor) not in module._SUPPORTED_COMPUTE_CAPABILITIES:
+            module._SUPPORTED_COMPUTE_CAPABILITIES += ((major, minor),)
+
+
+def qsa_nvfp4_primts_supported() -> bool:
+    """Whether this device runs the PrimTS NVFP4 QSA route.
+
+    SM100-family devices are supported outright. SM11x builds the same CuTe
+    DSL kernels for its own target, so ``QWEN4EXP_QSA_NVFP4_PRIMTS=1`` admits
+    them and widens FlashInfer's allowlist to match.
+    """
+    if current_platform.is_device_capability_family(100):
+        return True
+    if not current_platform.is_device_capability_family(110):
+        return False
+    if not os.environ.get("QWEN4EXP_QSA_NVFP4_PRIMTS", "").startswith("1"):
+        return False
+    _widen_prims_ts_allowlist()
+    return True
 
 
 @triton.jit
